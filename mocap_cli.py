@@ -26,7 +26,14 @@ for p in (str(SRC_DIR), str(GVHMR_DIR)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
-from smpl_to_vmd import generate_mock_smpl_dance, retarget_smpl_to_vmd  # noqa: E402
+from smpl_to_vmd import (  # noqa: E402
+    build_mock_camera_vmd,
+    generate_mock_smpl_dance,
+    gv_ay_to_ayfz,
+    load_smplx_j_template_24,
+    retarget_smpl_to_vmd,
+    solve_and_write_matched_camera_vmd,
+)
 
 
 def find_ffmpeg() -> str:
@@ -141,7 +148,7 @@ def _run_gvhmr_inference(
     *,
     static_cam: bool = True,
     progress_path: Path | None = None,
-) -> tuple[dict, float]:
+) -> tuple[dict, float, tuple[int, int]]:
     """在 RTX 3060 Ti 8GB 下分阶段执行 GVHMR 静态机位推理，严格按阶段释放显存。"""
     import gc
     import torch
@@ -216,7 +223,8 @@ def _run_gvhmr_inference(
             "bbx_xys": bbx_xys,
             "kp2d": kp2d,
             "K_fullimg": K_fullimg,
-            "cam_angvel": torch.zeros((length, 6), dtype=torch.float32),
+            # GVHMR cam_angvel 为 6D 旋转表示，静态相机单位阵为 [1,0,0,0,1,0] 而非全零
+            "cam_angvel": torch.tensor([1.0, 0.0, 0.0, 0.0, 1.0, 0.0], dtype=torch.float32).repeat(length, 1),
             "f_imgseq": f_imgseq,
         }
 
@@ -235,7 +243,7 @@ def _run_gvhmr_inference(
         )
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
-        return pred, peak_vram_mb
+        return pred, peak_vram_mb, (int(width), int(height))
     finally:
         os.chdir(orig_cwd)
         torch.load = _orig_torch_load
@@ -245,6 +253,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="GVHMR 视频动捕转 MMD 32 标准骨 .vmd")
     ap.add_argument("--video", required=True, help="输入舞蹈视频路径")
     ap.add_argument("--out-vmd", required=True, help="输出 .vmd 路径")
+    ap.add_argument("--out-cam-vmd", default="", help="可选：输出同源反解原片相机 .vmd 路径")
     ap.add_argument("--out-wav", default="", help="可选：输出提取的原声 .wav 路径")
     ap.add_argument(
         "--static-cam",
@@ -265,6 +274,7 @@ def main() -> int:
         return 2
 
     out_vmd = Path(args.out_vmd).resolve()
+    out_cam_vmd = Path(args.out_cam_vmd).resolve() if args.out_cam_vmd else None
     out_wav = Path(args.out_wav).resolve() if args.out_wav else None
     prog = Path(args.progress_json).resolve() if args.progress_json else None
 
@@ -276,6 +286,9 @@ def main() -> int:
         use_dur, has_audio = _preprocess_video_and_audio(video_path, norm_mp4, out_wav, args.max_sec)
         peak_vram_mb = 0.0
         engine_name = "mock"
+        static_conf = None
+        incam_tuple = None
+        j_tmpl = None
 
         if args.mock:
             _write_progress(prog, "gvhmr_pose", 60, "Mock 模式生成 3D 骨架律动…")
@@ -291,18 +304,76 @@ def main() -> int:
                     check=False,
                     capture_output=True,
                 )
-            pred, peak_vram_mb = _run_gvhmr_inference(
+            pred, peak_vram_mb, img_wh = _run_gvhmr_inference(
                 norm_mp4, tmp_dir / "gvhmr_work", static_cam=bool(args.static_cam), progress_path=prog
             )
             sp = pred["smpl_params_global"]
-            g_ori = sp["global_orient"].numpy()
-            b_pose = sp["body_pose"].numpy()
-            transl = sp["transl"].numpy()
+            g_ori = sp["global_orient"].detach().float().cpu().numpy()
+            b_pose = sp["body_pose"].detach().float().cpu().numpy()
+            transl = sp["transl"].detach().float().cpu().numpy()
 
-        _write_progress(prog, "retarget_vmd", 92, "SMPL → MMD 32 骨重定向与足底锁死…")
+            # 加载真实 SMPLX_NEUTRAL.npz 骨架（含预测 betas 体型），彻底消除 Pelvis 原点 -0.351m vs +0.94m 差值
+            smplx_npz = CKPT_DIR / "body_models" / "smplx" / "SMPLX_NEUTRAL.npz"
+            if smplx_npz.is_file():
+                betas_np = sp["betas"].detach().float().cpu().numpy() if "betas" in sp else None
+                j_tmpl = load_smplx_j_template_24(smplx_npz, betas=betas_np)
+
+            j0 = j_tmpl[0] if j_tmpl is not None else None
+            # GVHMR pred["smpl_params_global"] 输出在 GV0(ay) 系（相机位于 -Z 看向 +Z），
+            # 经绕 +Y 左乘 180° 转入 retarget_smpl_to_vmd 约定的正面 +Z（ayfz）基准系
+            g_ori, transl = gv_ay_to_ayfz(g_ori, transl, j_pelvis=j0)
+
+            sp_incam = pred.get("smpl_params_incam")
+            K_fullimg = pred.get("K_fullimg")
+            if sp_incam is not None and K_fullimg is not None:
+                incam_tuple = (
+                    sp_incam["global_orient"].detach().float().cpu().numpy(),
+                    sp_incam["transl"].detach().float().cpu().numpy(),
+                    K_fullimg.detach().float().cpu().numpy(),
+                    img_wh,
+                )
+            net_out = pred.get("net_outputs") or {}
+            logits = net_out.get("static_conf_logits")
+            if logits is not None:
+                import numpy as np
+
+                lg = np.nan_to_num(logits[0].detach().float().cpu().numpy().astype(np.float64), nan=0.0)
+                static_conf = 1.0 / (1.0 + np.exp(-np.clip(lg, -20.0, 20.0)))
+
+        _write_progress(prog, "retarget_vmd", 92, "SMPL → MMD 32 骨重定向与同源原片相机反解…")
         retarget_info = retarget_smpl_to_vmd(
-            g_ori, b_pose, transl, out_vmd, fps=30.0, model_name=f"VX01_{video_path.stem[:12]}"
+            g_ori,
+            b_pose,
+            transl,
+            out_vmd,
+            fps=30.0,
+            j_template=j_tmpl,
+            static_conf=static_conf,
+            return_pose_context=bool(out_cam_vmd),
+            model_name=f"VX01_{video_path.stem[:12]}",
         )
+        pose_ctx = retarget_info.pop("_pose_ctx", None)
+
+        cam_frames_cnt = 0
+        estimated_fov = 45
+        if out_cam_vmd is not None and pose_ctx is not None:
+            if incam_tuple is not None:
+                g_c, t_c, K_arr, wh = incam_tuple
+                cam_info = solve_and_write_matched_camera_vmd(
+                    g_c,
+                    t_c,
+                    K_arr,
+                    wh,
+                    pose_ctx["pelvis_pos_rh"],
+                    pose_ctx["R_pelvis_ay"],
+                    pose_ctx["scale"],
+                    out_cam_vmd,
+                    j_pelvis=(j_tmpl[0] if j_tmpl is not None else None),
+                )
+            else:
+                cam_info = build_mock_camera_vmd(pose_ctx["pelvis_pos_rh"], out_cam_vmd, fov_deg=45)
+            cam_frames_cnt = int(cam_info.get("camera_frames", 0))
+            estimated_fov = int(cam_info.get("estimated_fov_deg", 45))
 
     elapsed = round(time.time() - t0, 2)
     result = {
@@ -310,6 +381,9 @@ def main() -> int:
         "engine": engine_name,
         "video": str(video_path),
         "out_vmd": str(out_vmd),
+        "out_cam_vmd": str(out_cam_vmd) if out_cam_vmd else "",
+        "camera_frames": cam_frames_cnt,
+        "estimated_fov_deg": estimated_fov,
         "out_wav": str(out_wav) if out_wav else "",
         "has_audio": has_audio,
         "elapsed_sec": elapsed,
