@@ -5,8 +5,8 @@ description: "Agent-Native 单目舞蹈视频 3D 动捕转 MMD 32 标准骨 VMD 
 
 # gvhmr-vmd — Agent-Native 视频动捕薄入口
 
-> **零配置直呼入口**：`"X:\ai_tool\gvhmr-vmd-sandbox\bin\gvhmr-vmd.cmd"`（自动挂 `.venv`、CUDA 与 UTF-8，全命令支持 `--json`）。
-> **能力边界**：专攻「真实/二次元舞蹈视频 → MMD 32 骨 `.vmd` + 同源原片相机 `.vmd` + 原声 `.wav`」；不做 3D 渲染与后期剪辑。
+> **双平台统一入口**：`bin/gvhmr-vmd`（macOS/Linux） / `bin/gvhmr-vmd.cmd`（Windows，自动挂 `.venv`、CUDA 与 UTF-8，全命令支持 `--json`）。
+> **唯一职责与禁区**：动捕采集厂——专攻「单目真人舞蹈视频 `.mp4` → MMD 32 骨 `.vmd` + 同源参考相机 + 接触表」；**绝不碰音乐节拍/选窗（交 `cadence-cut`）、积木运镜（交 `cadence-cam`）、3D 渲染（交 `vmd-studio`）与 2D 后期（交 `cadence-post`）**。
 
 ## 1. 意图路由表（先查表，严禁手搓临时推理脚本）
 
